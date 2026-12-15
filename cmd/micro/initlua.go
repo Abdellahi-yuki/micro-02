@@ -12,6 +12,7 @@ import (
 	"github.com/micro-editor/micro/v2/internal/config"
 	"github.com/micro-editor/micro/v2/internal/display"
 	ulua "github.com/micro-editor/micro/v2/internal/lua"
+	"github.com/micro-editor/micro/v2/internal/overlay"
 	"github.com/micro-editor/micro/v2/internal/screen"
 	"github.com/micro-editor/micro/v2/internal/shell"
 	"github.com/micro-editor/micro/v2/internal/util"
@@ -35,6 +36,8 @@ func LuaImport(pkg string) *lua.LTable {
 		return luaImportMicroConfig()
 	case "micro/util":
 		return luaImportMicroUtil()
+	case "micro/overlay":
+		return luaImportMicroOverlay()
 	default:
 		return ulua.Import(pkg)
 	}
@@ -162,4 +165,118 @@ func luaImportMicroUtil() *lua.LTable {
 	}))
 
 	return pkg
+}
+
+func luaImportMicroOverlay() *lua.LTable {
+	pkg := ulua.L.NewTable()
+
+	ulua.L.SetField(pkg, "New", luar.New(ulua.L, func(x, y, w, h int) *lua.LTable {
+		owner := luaOverlayCallerPlugin()
+		ow := overlay.New(x, y, w, h, owner)
+		tbl := ulua.L.NewTable()
+
+		ulua.L.SetField(tbl, "Open", luar.New(ulua.L, func(_ lua.LValue) {
+			ow.Open()
+		}))
+		ulua.L.SetField(tbl, "Close", luar.New(ulua.L, func(_ lua.LValue) {
+			ow.Close()
+		}))
+		ulua.L.SetField(tbl, "SetCell", luar.New(ulua.L, func(_ lua.LValue, cx, cy int, ch string, fg, bg string) {
+			ow.SetCell(cx, cy, ch, fg, bg)
+		}))
+		ulua.L.SetField(tbl, "SetRect", luar.New(ulua.L, func(_ lua.LValue, rx, ry, rw, rh int) {
+			if rw < 1 {
+				rw = 1
+			}
+			if rh < 1 {
+				rh = 1
+			}
+			ow.X, ow.Y, ow.W, ow.H = rx, ry, rw, rh
+		}))
+		ulua.L.SetField(tbl, "GetRect", luar.New(ulua.L, func(_ lua.LValue) (int, int, int, int) {
+			return ow.X, ow.Y, ow.W, ow.H
+		}))
+		ulua.L.SetField(tbl, "IsOpen", luar.New(ulua.L, func(_ lua.LValue) bool {
+			return ow.IsOpen()
+		}))
+
+		ulua.L.SetField(tbl, "OnDraw", luar.New(ulua.L, func(_ lua.LValue, fn *lua.LFunction) {
+			ow.OnDraw(func(w *overlay.Window) {
+				luaOverlayCall(fn, luar.New(ulua.L, tbl))
+			})
+		}))
+		ulua.L.SetField(tbl, "OnKey", luar.New(ulua.L, func(_ lua.LValue, fn *lua.LFunction) {
+			ow.OnKey(func(key string) bool {
+				val, err := luaOverlayCallWithRet(fn, luar.New(ulua.L, key))
+				if err != nil {
+					return false
+				}
+				if b, ok := val.(lua.LBool); ok {
+					return bool(b)
+				}
+				return val != lua.LNil
+			})
+		}))
+		ulua.L.SetField(tbl, "OnMouse", luar.New(ulua.L, func(_ lua.LValue, fn *lua.LFunction) {
+			ow.OnMouse(func(mx, my int, button, action string) bool {
+				val, err := luaOverlayCallWithRet(fn, luar.New(ulua.L, mx), luar.New(ulua.L, my), luar.New(ulua.L, button), luar.New(ulua.L, action))
+				if err != nil {
+					return false
+				}
+				if b, ok := val.(lua.LBool); ok {
+					return bool(b)
+				}
+				return val != lua.LNil
+			})
+		}))
+
+		return tbl
+	}))
+
+	ulua.L.SetField(pkg, "CloseAll", luar.New(ulua.L, func() {
+		overlay.CloseAll()
+	}))
+	ulua.L.SetField(pkg, "CloseByOwner", luar.New(ulua.L, func(owner string) {
+		overlay.CloseByOwner(owner)
+	}))
+
+	return pkg
+}
+
+func luaOverlayCall(fn *lua.LFunction, args ...lua.LValue) {
+	if fn == nil {
+		return
+	}
+	err := ulua.L.CallByParam(lua.P{
+		Fn:      fn,
+		NRet:    0,
+		Protect: true,
+	}, args...)
+	if err != nil {
+		screen.TermMessage("overlay callback error: ", err)
+	}
+}
+
+func luaOverlayCallWithRet(fn *lua.LFunction, args ...lua.LValue) (lua.LValue, error) {
+	if fn == nil {
+		return lua.LNil, nil
+	}
+	err := ulua.L.CallByParam(lua.P{
+		Fn:      fn,
+		NRet:    1,
+		Protect: true,
+	}, args...)
+	if err != nil {
+		screen.TermMessage("overlay callback error: ", err)
+		return lua.LNil, err
+	}
+	ret := ulua.L.Get(-1)
+	ulua.L.Pop(1)
+	return ret, nil
+}
+
+func luaOverlayCallerPlugin() string {
+	// Best-effort: owner detection is not reliable across gopher-lua versions.
+	// Reload/unload paths close overlays via overlay.CloseAll/CloseByOwner.
+	return ""
 }

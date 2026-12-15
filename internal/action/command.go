@@ -16,6 +16,8 @@ import (
 	"github.com/micro-editor/micro/v2/internal/buffer"
 	"github.com/micro-editor/micro/v2/internal/clipboard"
 	"github.com/micro-editor/micro/v2/internal/config"
+	"github.com/micro-editor/micro/v2/internal/display"
+	"github.com/micro-editor/micro/v2/internal/overlay"
 	"github.com/micro-editor/micro/v2/internal/screen"
 	"github.com/micro-editor/micro/v2/internal/shell"
 	"github.com/micro-editor/micro/v2/internal/util"
@@ -67,6 +69,7 @@ func InitCommands() {
 		"retab":       {(*BufPane).RetabCmd, nil},
 		"raw":         {(*BufPane).RawCmd, nil},
 		"textfilter":  {(*BufPane).TextFilterCmd, nil},
+		"colorpicker": {(*BufPane).ColorPickerCmd, nil},
 	}
 }
 
@@ -115,6 +118,9 @@ func (h *BufPane) PluginCmd(args []string) {
 	}
 
 	config.PluginCommand(buffer.LogBuf, args[0], args[1:])
+	if len(args) > 0 && (args[0] == "remove" || args[0] == "uninstall") {
+		overlay.CloseAll()
+	}
 }
 
 // RetabCmd changes all spaces to tabs or all tabs to spaces
@@ -131,6 +137,59 @@ func (h *BufPane) RawCmd(args []string) {
 	tp := NewTabFromPane(0, 0, width, height-iOffset, NewRawPane(nil))
 	Tabs.AddTab(tp)
 	Tabs.SetActive(len(Tabs.List) - 1)
+}
+
+// ColorPickerCmd toggles the color picker widget.
+func (h *BufPane) ColorPickerCmd(args []string) {
+	cp := display.ColorPickerWidget
+	if cp.Open {
+		// If closed manually via command, restore original selection.
+		if cp.HasOrigState && cp.OrigBuf != nil {
+			c := cp.OrigBuf.GetActiveCursor()
+			c.Loc = cp.OrigLoc
+			if cp.OrigHadSelect {
+				c.CurSelection[0] = cp.OrigSelStart
+				c.CurSelection[1] = cp.OrigSelEnd
+			} else {
+				c.ResetSelection()
+			}
+			c.OrigSelection = c.CurSelection
+		}
+		cp.Close()
+		cp.ClearTarget()
+		cp.ReplaceOnConfirm = false
+		cp.HasOrigState = false
+		return
+	}
+	// If cursor is on a hex color, prefill picker and mark it for replacement.
+	cp.ClearTarget()
+	cp.ReplaceOnConfirm = false
+	cp.HasOrigState = false
+	if h != nil && h.Buf != nil {
+		c := h.Buf.GetActiveCursor()
+		cp.SetTargetFromBuffer(h.Buf, c.Loc)
+		if cp.HasTarget {
+			// Replace this token on confirm, regardless of selection state.
+			cp.ReplaceOnConfirm = true
+			// Highlight the token while picker is open.
+			cp.HasOrigState = true
+			cp.OrigBuf = h.Buf
+			cp.OrigLoc = c.Loc
+			cp.OrigSelStart = c.CurSelection[0]
+			cp.OrigSelEnd = c.CurSelection[1]
+			cp.OrigHadSelect = c.HasSelection()
+			c.SetSelectionStart(cp.TargetStart)
+			c.SetSelectionEnd(cp.TargetEnd)
+			c.OrigSelection = c.CurSelection
+			c.Loc = cp.TargetEnd
+			h.Cursor = c
+			h.Relocate()
+		}
+	}
+	// Open centered (same as Toggle default).
+	// Use screen size via Toggle-like positioning.
+	w, hscreen := screen.Screen.Size()
+	cp.OpenAt((w-cp.Width())/2, (hscreen-cp.Height())/2)
 }
 
 // TextFilterCmd filters the selection through the command.
@@ -342,6 +401,8 @@ func ReloadConfig() {
 
 func reloadRuntime(reloadPlugins bool) {
 	if reloadPlugins {
+		// Close plugin-owned floating overlays before reloading plugins.
+		overlay.CloseAll()
 		err := config.RunPluginFn("deinit")
 		if err != nil {
 			screen.TermMessage(err)

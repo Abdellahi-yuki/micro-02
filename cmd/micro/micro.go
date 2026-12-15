@@ -22,6 +22,8 @@ import (
 	"github.com/micro-editor/micro/v2/internal/buffer"
 	"github.com/micro-editor/micro/v2/internal/clipboard"
 	"github.com/micro-editor/micro/v2/internal/config"
+	"github.com/micro-editor/micro/v2/internal/display"
+	"github.com/micro-editor/micro/v2/internal/overlay"
 	"github.com/micro-editor/micro/v2/internal/screen"
 	"github.com/micro-editor/micro/v2/internal/shell"
 	"github.com/micro-editor/micro/v2/internal/util"
@@ -515,6 +517,17 @@ func DoEvent() {
 	}
 	action.MainTab().Display()
 	action.InfoBar.Display()
+	display.ColorPickerWidget.Draw()
+	for _, w := range overlay.List() {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					screen.TermMessage("overlay draw error: ", r)
+				}
+			}()
+			w.Draw()
+		}()
+	}
 	screen.Screen.Show()
 
 	// Check for new events
@@ -552,14 +565,98 @@ func DoEvent() {
 	}
 
 	if event != nil {
-		_, resize := event.(*tcell.EventResize)
-		if resize {
-			action.InfoBar.HandleEvent(event)
-			action.Tabs.HandleEvent(event)
-		} else if action.InfoBar.HasPrompt {
-			action.InfoBar.HandleEvent(event)
+		if overlay.HasOpen() {
+			if _, ok := event.(*tcell.EventResize); ok {
+				// Let resize propagate so layout updates normally.
+				action.InfoBar.HandleEvent(event)
+				action.Tabs.HandleEvent(event)
+			} else {
+				handled := handleOverlayEvent(event)
+				if !handled {
+					// Overlay didn't consume it; fall back to normal handling.
+					if action.InfoBar.HasPrompt {
+						action.InfoBar.HandleEvent(event)
+					} else {
+						action.Tabs.HandleEvent(event)
+					}
+				}
+			}
+		} else if display.ColorPickerWidget.Open {
+			if _, ok := event.(*tcell.EventResize); ok {
+				// Let resize propagate so layout updates normally.
+				action.InfoBar.HandleEvent(event)
+				action.Tabs.HandleEvent(event)
+			} else {
+				consumed, insertHex := display.ColorPickerWidget.HandleEvent(event)
+				if consumed {
+					if insertHex != "" {
+						bp := action.MainTab().CurPane()
+						cp := display.ColorPickerWidget
+						replaced := false
+
+						if cp.ReplaceOnConfirm {
+							// A token was detected when the picker opened:
+							// explicitly delete it and put the new hex there.
+							buf := cp.TargetBuf
+							if buf == nil && bp != nil {
+								buf = bp.Buf
+							}
+							replaced = cp.ReplaceTarget(buf, insertHex)
+							if !replaced {
+								screen.TermMessage("colorpicker: could not find the hex token to replace")
+							}
+						} else if bp != nil {
+							// No token under the cursor: plain insertion.
+							c := bp.Buf.GetActiveCursor()
+							c.ResetSelection()
+							insertLoc := c.Loc
+							bp.Buf.Insert(insertLoc, insertHex)
+							c.GotoLoc(buffer.Loc{X: insertLoc.X + util.CharacterCountInString(insertHex), Y: insertLoc.Y})
+							replaced = true
+						}
+
+						cp.ClearTarget()
+						cp.ReplaceOnConfirm = false
+						cp.HasOrigState = false
+						if bp != nil {
+							bp.Cursor = bp.Buf.GetActiveCursor()
+							bp.Relocate()
+						}
+					} else if !display.ColorPickerWidget.Open {
+						// Closed/cancelled - restore original selection/cursor.
+						// Other consumed events (arrows, hue keys, mouse drags)
+						// leave the picker open and must not clear target state.
+						cp := display.ColorPickerWidget
+						if cp.HasOrigState && cp.OrigBuf != nil {
+							c := cp.OrigBuf.GetActiveCursor()
+							c.Loc = cp.OrigLoc
+							if cp.OrigHadSelect {
+								c.CurSelection[0] = cp.OrigSelStart
+								c.CurSelection[1] = cp.OrigSelEnd
+							} else {
+								c.ResetSelection()
+							}
+							c.OrigSelection = c.CurSelection
+						}
+						cp.ClearTarget()
+						cp.ReplaceOnConfirm = false
+						cp.HasOrigState = false
+					}
+					// Swallow event so it doesn't reach the text.
+				} else {
+					action.Tabs.HandleEvent(event)
+				}
+			}
 		} else {
-			action.Tabs.HandleEvent(event)
+			_, resize := event.(*tcell.EventResize)
+			if resize {
+				action.InfoBar.HandleEvent(event)
+				action.Tabs.HandleEvent(event)
+			} else if action.InfoBar.HasPrompt {
+				action.InfoBar.HandleEvent(event)
+			} else {
+				action.Tabs.HandleEvent(event)
+			}
 		}
 	}
 
@@ -567,4 +664,82 @@ func DoEvent() {
 	if err != nil {
 		screen.TermMessage(err)
 	}
+}
+
+func handleOverlayEvent(event tcell.Event) bool {
+	w := overlay.Topmost()
+	if w == nil {
+		return false
+	}
+
+	switch e := event.(type) {
+	case *tcell.EventKey:
+		// Reserved key: always closes the topmost overlay so you can't get trapped.
+		if e.Key() == tcell.KeyEsc {
+			overlay.CloseTopmost()
+			return true
+		}
+		name := e.Name()
+		handled := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					screen.TermMessage("overlay key error: ", r)
+				}
+			}()
+			handled = w.HandleKey(name)
+		}()
+		// Consume keys while an overlay is open to prevent leaking into editor.
+		_ = handled
+		return true
+	case *tcell.EventMouse:
+		mx, my := e.Position()
+		localX := mx - w.X
+		localY := my - w.Y
+		button, action := overlayMouseInfo(e)
+		consumed := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					screen.TermMessage("overlay mouse error: ", r)
+				}
+			}()
+			consumed = w.HandleMouse(localX, localY, button, action)
+		}()
+		// Consume mouse events while an overlay is open.
+		_ = consumed
+		return true
+	default:
+		// For unknown events, don't block the editor.
+		return false
+	}
+}
+
+func overlayMouseInfo(e *tcell.EventMouse) (string, string) {
+	btns := e.Buttons()
+	switch btns {
+	case tcell.WheelUp:
+		return "WheelUp", "press"
+	case tcell.WheelDown:
+		return "WheelDown", "press"
+	case tcell.WheelLeft:
+		return "WheelLeft", "press"
+	case tcell.WheelRight:
+		return "WheelRight", "press"
+	case tcell.ButtonNone:
+		return "None", "release"
+	}
+
+	button := "Unknown"
+	if btns&tcell.Button1 != 0 {
+		button = "Left"
+	} else if btns&tcell.Button2 != 0 {
+		button = "Middle"
+	} else if btns&tcell.Button3 != 0 {
+		button = "Right"
+	}
+
+	// We can't perfectly distinguish press vs drag here without state,
+	// but we provide a useful value.
+	return button, "press"
 }
